@@ -13,7 +13,7 @@ use frost_ed25519::{
 };
 use futures::future::join_all;
 use minicbor::{Decode, Encode};
-use rand::thread_rng;
+use rand_8::thread_rng;
 use rust_decimal::prelude::ToPrimitive;
 use tokio::sync::{mpsc, watch};
 use tracing::{Instrument, Span, debug, info, info_span, instrument, warn};
@@ -1086,7 +1086,7 @@ mod tests {
     use num_bigint::BigUint;
     use num_rational::BigRational;
     use num_traits::FromPrimitive as _;
-    use rand::thread_rng;
+    use rand_8::thread_rng;
     use tokio::sync::{
         mpsc::{self, error::TryRecvError},
         watch,

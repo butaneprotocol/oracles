@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use minicbor::{Decode, Encode};
-use rand::Rng;
+use rand::RngExt;
 use tokio::{
     sync::watch,
     time::{Duration, Instant},
@@ -91,7 +91,7 @@ impl RaftState {
             last_event: start_time,
             heartbeat_freq,
             timeout_freq,
-            jitter: Duration::from_millis(rand::thread_rng().gen_range(50..100)),
+            jitter: Duration::from_millis(rand::rng().random_range(50..100)),
             status: RaftStatus::Follower {
                 leader: None,
                 voted_for: None,

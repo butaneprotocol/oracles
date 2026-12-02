@@ -1,5 +1,5 @@
 [advisories]
 informational_warnings = []
 ignore = [
-    "RUSTSEC-2026-0235", # rkyv vulnerability, but we don't actually use it
+    "RUSTSEC-2026-0620", # curve25519-dalek vuln coming from frost-ed25519, only affects people who compile with specific flags
 ]
