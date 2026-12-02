@@ -4,7 +4,7 @@ use std::{
     time::SystemTime,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use frost_ed25519::{
     Identifier, SigningPackage, aggregate,
     keys::{KeyPackage, PublicKeyPackage},
@@ -368,18 +368,14 @@ impl Signer {
             SignerState::Leader(LeaderState::CollectingCommitments { round, .. }) => {
                 info!(
                     round,
-                    "Finishing round before collecting enough commitments; publishing empty payload"
+                    "finishing round before collecting enough commitments; not publishing any new payloads"
                 );
-                let now = SystemTime::now();
-                let payload = SignedEntries {
-                    timestamp: now,
-                    synthetics: vec![],
-                    generics: vec![],
-                };
-                self.publish(self.id.clone(), payload).await
+                let publish_result = self.republish_last_payload(self.id.clone()).await;
+                self.state = SignerState::Leader(LeaderState::Ready);
+                publish_result
             }
             SignerState::Leader(LeaderState::CollectingSignatures { round, .. }) => {
-                info!(round, "Finishing round before collecting enough signatures");
+                info!(round, "finishing round before collecting enough signatures");
                 self.complete_round().await
             }
             _ => Ok(()),
@@ -567,6 +563,12 @@ impl Signer {
             return Ok(());
         }
         let round_span = round_span.clone();
+
+        let identifier = commitment.identifier.into();
+        if !self.public_key.verifying_shares().contains_key(&identifier) {
+            warn!(%from, "commitment for unrecognized identifier");
+            bail!("commitment for unrecognized identifier (from {from:?})")
+        }
 
         if commitments
             .iter()
@@ -762,7 +764,9 @@ impl Signer {
         for (synthetic, result) in choose_synth_feeds_to_sign(&leader_feed, &my_feed) {
             match result {
                 ComparisonResult::Sign => {
-                    let package = synthetic_packages.remove(synthetic).unwrap();
+                    let package = synthetic_packages
+                        .remove(synthetic)
+                        .context("missing synthetic package")?;
                     packages.insert(synthetic.to_string(), package);
                     debug!(histogram.sent_signature = 1, synthetic, "signature metrics");
                 }
@@ -783,7 +787,9 @@ impl Signer {
         for (feed, result) in choose_generic_feeds_to_sign(&leader_feed, &my_feed) {
             match result {
                 ComparisonResult::Sign => {
-                    let package = generic_packages.remove(feed).unwrap();
+                    let package = generic_packages
+                        .remove(feed)
+                        .context("missing generic package")?;
                     packages.insert(feed.to_string(), package);
                     debug!(histogram.sent_signature = 0, feed, "signature metrics");
                 }
@@ -845,6 +851,12 @@ impl Signer {
             return Ok(());
         }
 
+        let identifier = signature.identifier.into();
+        if !self.public_key.verifying_shares().contains_key(&identifier) {
+            warn!(%from, "signature for unrecognized identifier");
+            bail!("signature for unrecognized identifier (from {from:?})")
+        }
+
         if signatures
             .iter()
             .any(|s| s.identifier == signature.identifier)
@@ -867,8 +879,32 @@ impl Signer {
     }
 
     async fn complete_round(&mut self) -> Result<()> {
+        match self.try_complete_round().await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let round = match &self.state {
+                    SignerState::Leader(LeaderState::CollectingSignatures { round, .. }) => round,
+                    SignerState::Leader(LeaderState::CollectingCommitments { round, .. }) => round,
+                    _ => {
+                        return Err(error).context("failed to complete round");
+                    }
+                };
+                warn!(
+                    %error,
+                    round,
+                    "failed to complete round, not publishing any new payloads"
+                );
+
+                let publish_result = self.republish_last_payload(self.id.clone()).await;
+                self.state = SignerState::Leader(LeaderState::Ready);
+                publish_result?;
+                Err(error).context("failed to complete round")
+            }
+        }
+    }
+
+    async fn try_complete_round(&mut self) -> Result<()> {
         let SignerState::Leader(LeaderState::CollectingSignatures {
-            round,
             price_data,
             signatures,
             packages,
@@ -878,7 +914,6 @@ impl Signer {
             // We're not a leader, or we're not waiting for signatures
             return Ok(());
         };
-        let round = round.clone();
 
         // We've finally collected all the signatures we need! Now just aggregate them
         let mut signature_maps = BTreeMap::new();
@@ -915,7 +950,7 @@ impl Signer {
             synthetic_entries.insert(
                 entry.feed.synthetic.clone(),
                 SyntheticEntry {
-                    price: entry.price.to_f64().expect("Could not convert decimal"),
+                    price: entry.price.to_f64().context("could not convert decimal")?,
                     feed: Signed {
                         data: entry.feed.clone(),
                         signature,
@@ -961,18 +996,22 @@ impl Signer {
 
         self.publish(self.id.clone(), payload.clone()).await?;
 
-        // Notify our peers that we've agreed to sign the payload
-        self.message_sink
-            .broadcast(SignerMessage {
-                round,
-                data: SignerMessageData::Publish(payload),
-            })
-            .await;
-
         // And now that we've signed something, wait for the next round
         self.state = SignerState::Leader(LeaderState::Ready);
 
         Ok(())
+    }
+
+    async fn republish_last_payload(&mut self, publisher: NodeId) -> Result<()> {
+        let payload = self.latest_payload.clone().unwrap_or_else(|| {
+            let now = SystemTime::now();
+            SignedEntries {
+                timestamp: now,
+                synthetics: vec![],
+                generics: vec![],
+            }
+        });
+        self.publish(publisher, payload).await
     }
 
     async fn publish(&mut self, publisher: NodeId, payload: SignedEntries) -> Result<()> {
@@ -988,6 +1027,20 @@ impl Signer {
             .send((publisher, payload.clone()))
             .await
             .context("Could not publish signed result")?;
+
+        if let SignerState::Leader(
+            LeaderState::CollectingSignatures { round, .. }
+            | LeaderState::CollectingCommitments { round, .. },
+        ) = &self.state
+        {
+            // Notify our peers that we've agreed to sign this round's payload
+            self.message_sink
+                .broadcast(SignerMessage {
+                    round: round.to_string(),
+                    data: SignerMessageData::Publish(payload.clone()),
+                })
+                .await;
+        }
 
         if self
             .latest_payload
@@ -1082,7 +1135,10 @@ fn needs_more_commitments(
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
-    use frost_ed25519::keys::{self, IdentifierList, KeyPackage};
+    use frost_ed25519::{
+        Identifier,
+        keys::{self, IdentifierList, KeyPackage},
+    };
     use num_bigint::BigUint;
     use num_rational::BigRational;
     use num_traits::FromPrimitive as _;
@@ -1110,6 +1166,14 @@ mod tests {
         signer: Signer,
         receiver: NetworkReceiver<SignerMessage>,
         withhold_signature: bool,
+        corrupt_incoming_signatures: bool,
+        forge_commitment_identifier_from: Option<NodeId>,
+        forge_signature_identifier_from: Option<NodeId>,
+    }
+
+    // An identifier which isn't part of any key set built by construct_signers.
+    fn unrecognized_identifier() -> Identifier {
+        Identifier::try_from(1000).unwrap()
     }
 
     impl SignerOrchestrator {
@@ -1117,11 +1181,39 @@ mod tests {
             self.signer.process(event).await;
         }
         async fn process_incoming_messages(&mut self) {
-            while let Some(message) = self.receiver.try_recv().await {
+            while let Some(mut message) = self.receiver.try_recv().await {
                 if self.withhold_signature
                     && let SignerMessageData::RequestSignature { .. } = &message.data.data
                 {
                     continue;
+                }
+                if self.corrupt_incoming_signatures
+                    && let SignerMessageData::Sign(signature) = &mut message.data.data
+                {
+                    // Rotate the shares between feeds: each share is well-formed,
+                    // but none of them match the package they're attached to.
+                    let shares: Vec<_> = signature.signatures.values().cloned().collect();
+                    for (share, replacement) in signature
+                        .signatures
+                        .values_mut()
+                        .zip(shares.into_iter().cycle().skip(1))
+                    {
+                        *share = replacement;
+                    }
+                }
+                match &mut message.data.data {
+                    SignerMessageData::Commit(commitment)
+                        if self.forge_commitment_identifier_from.as_ref()
+                            == Some(&message.from) =>
+                    {
+                        commitment.identifier = unrecognized_identifier().into();
+                    }
+                    SignerMessageData::Sign(signature)
+                        if self.forge_signature_identifier_from.as_ref() == Some(&message.from) =>
+                    {
+                        signature.identifier = unrecognized_identifier().into();
+                    }
+                    _ => {}
                 }
                 self.signer
                     .process(SignerEvent::Message(
@@ -1171,6 +1263,9 @@ mod tests {
                     signer,
                     receiver,
                     withhold_signature: false,
+                    corrupt_incoming_signatures: false,
+                    forge_commitment_identifier_from: None,
+                    forge_signature_identifier_from: None,
                 }
             })
             .collect();
@@ -1661,6 +1756,144 @@ mod tests {
         let signed_entries = assert_round_complete(&mut payload_source)?;
         assert_eq!(signed_entries.synthetics.len(), 0);
         assert_eq!(signed_entries.generics.len(), 0);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_publish_empty_payload_when_completing_round_fails() -> Result<()> {
+        let leader_prices = PriceData {
+            synthetics: vec![
+                synthetic_data("FIRST", 3.50, &["A"], &[2], 1),
+                synthetic_data("SECOND", 3.50, &["A"], &[2], 1),
+            ],
+            generics: vec![],
+        };
+        let follower_prices = leader_prices.clone();
+        let (mut signers, mut network, mut payload_source) =
+            construct_signers(2, vec![leader_prices, follower_prices]).await?;
+
+        // The leader receives garbled signature shares, so aggregation fails.
+        signers[0].corrupt_incoming_signatures = true;
+
+        assign_roles(&mut signers).await;
+        run_round(&mut signers, &mut network).await;
+
+        // It still publishes something for this round, just with nothing in it,
+        // and tells the follower to publish the same (credited to the leader).
+        let leader_id = signers[0].id.clone();
+        for _ in &signers {
+            let (publisher, signed_entries) = payload_source.try_recv()?;
+            assert_eq!(publisher, leader_id);
+            assert_eq!(signed_entries.synthetics.len(), 0);
+            assert_eq!(signed_entries.generics.len(), 0);
+        }
+        assert_round_incomplete(&mut payload_source);
+
+        // And it recovers for the next round.
+        signers[0].corrupt_incoming_signatures = false;
+        start_second_round(&mut signers, &mut network).await;
+        signers[0]
+            .process(SignerEvent::RoundGracePeriodEnded("round2".into()))
+            .await;
+        while network.drain().await {
+            for signer in signers.iter_mut() {
+                signer.process_incoming_messages().await;
+            }
+        }
+        let signed_entries = assert_round_complete(&mut payload_source)?;
+        assert_eq!(signed_entries.synthetics.len(), 2);
+
+        Ok(())
+    }
+    #[tokio::test]
+    async fn should_ignore_commitments_with_unrecognized_identifiers() -> Result<()> {
+        let price_data = PriceData {
+            synthetics: vec![
+                synthetic_data("FIRST", 3.50, &["A"], &[2], 1),
+                synthetic_data("SECOND", 3.50, &["A"], &[2], 1),
+            ],
+            generics: vec![],
+        };
+        let (mut signers, mut network, mut payload_source) =
+            construct_signers(2, vec![price_data; 3]).await?;
+
+        // Follower #1's commitment claims an identifier outside the key set.
+        // If the leader counted it, it would stop collecting commitments
+        // and ask follower #1 to sign a package it isn't part of.
+        signers[0].forge_commitment_identifier_from = Some(signers[1].id.clone());
+
+        assign_roles(&mut signers).await;
+        signers[0]
+            .process(SignerEvent::RoundStarted("round".into()))
+            .await;
+
+        // Both followers commit
+        network.drain_one(&signers[0].id).await;
+        signers[1].process_incoming_messages().await;
+        signers[2].process_incoming_messages().await;
+
+        // The leader sees the forged commitment first
+        // (network.drain() delivers in arbitrary order, so step through it by hand)
+        network.drain_one(&signers[1].id).await;
+        signers[0].process_incoming_messages().await;
+        network.drain_one(&signers[2].id).await;
+        signers[0].process_incoming_messages().await;
+
+        while network.drain().await {
+            for signer in signers.iter_mut() {
+                signer.process_incoming_messages().await;
+            }
+        }
+
+        // It ignores the forged commitment and signs everything with follower #2.
+        let signed_entries = assert_round_complete(&mut payload_source)?;
+        assert_eq!(signed_entries.synthetics.len(), 2);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_ignore_signatures_with_unrecognized_identifiers() -> Result<()> {
+        let leader_prices = PriceData {
+            synthetics: vec![
+                synthetic_data("FIRST", 3.50, &["A"], &[2], 1),
+                synthetic_data("SECOND", 3.50, &["A"], &[2], 1),
+            ],
+            generics: vec![],
+        };
+        let follower1_prices = PriceData {
+            synthetics: vec![
+                synthetic_data("FIRST", 3.50, &["A"], &[2], 1),
+                synthetic_data("SECOND", 3.50, &["A"], &[3], 2),
+            ],
+            generics: vec![],
+        };
+        let follower2_prices = PriceData {
+            synthetics: vec![
+                synthetic_data("FIRST", 3.50, &["A"], &[3], 2),
+                synthetic_data("SECOND", 3.50, &["A"], &[2], 1),
+            ],
+            generics: vec![],
+        };
+
+        // Follower #1 agrees with the leader on FIRST, follower #2 on SECOND.
+        // Follower #2's signature claims an identifier outside the key set.
+        let (mut signers, mut network, mut payload_source) =
+            construct_signers(2, vec![leader_prices, follower1_prices, follower2_prices]).await?;
+        signers[0].forge_signature_identifier_from = Some(signers[2].id.clone());
+
+        // The leader rejects the forged signature and keeps waiting for follower #2,
+        // instead of feeding it into aggregation (which would fail the whole round).
+        assign_roles(&mut signers).await;
+        run_round(&mut signers, &mut network).await;
+        assert_round_incomplete(&mut payload_source);
+
+        // When the round ends, it still publishes the feed it has valid signatures for.
+        start_second_round(&mut signers, &mut network).await;
+        let signed_entries = assert_round_complete(&mut payload_source)?;
+        assert_eq!(signed_entries.synthetics.len(), 1);
+        assert_eq!(signed_entries.synthetics[0].feed.data.synthetic, "FIRST");
 
         Ok(())
     }
