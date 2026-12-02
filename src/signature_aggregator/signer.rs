@@ -4,7 +4,7 @@ use std::{
     time::SystemTime,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use frost_ed25519::{
     Identifier, SigningPackage, aggregate,
     keys::{KeyPackage, PublicKeyPackage},
@@ -564,6 +564,12 @@ impl Signer {
         }
         let round_span = round_span.clone();
 
+        let identifier = commitment.identifier.into();
+        if !self.public_key.verifying_shares().contains_key(&identifier) {
+            warn!(%from, "commitment for unrecognized identifier");
+            bail!("commitment for unrecognized identifier (from {from:?})")
+        }
+
         if commitments
             .iter()
             .any(|(_, c)| c.identifier == commitment.identifier)
@@ -845,6 +851,12 @@ impl Signer {
             return Ok(());
         }
 
+        let identifier = signature.identifier.into();
+        if !self.public_key.verifying_shares().contains_key(&identifier) {
+            warn!(%from, "signature for unrecognized identifier");
+            bail!("signature for unrecognized identifier (from {from:?})")
+        }
+
         if signatures
             .iter()
             .any(|s| s.identifier == signature.identifier)
@@ -1123,7 +1135,10 @@ fn needs_more_commitments(
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
-    use frost_ed25519::keys::{self, IdentifierList, KeyPackage};
+    use frost_ed25519::{
+        Identifier,
+        keys::{self, IdentifierList, KeyPackage},
+    };
     use num_bigint::BigUint;
     use num_rational::BigRational;
     use num_traits::FromPrimitive as _;
@@ -1152,6 +1167,13 @@ mod tests {
         receiver: NetworkReceiver<SignerMessage>,
         withhold_signature: bool,
         corrupt_incoming_signatures: bool,
+        forge_commitment_identifier_from: Option<NodeId>,
+        forge_signature_identifier_from: Option<NodeId>,
+    }
+
+    // An identifier which isn't part of any key set built by construct_signers.
+    fn unrecognized_identifier() -> Identifier {
+        Identifier::try_from(1000).unwrap()
     }
 
     impl SignerOrchestrator {
@@ -1178,6 +1200,20 @@ mod tests {
                     {
                         *share = replacement;
                     }
+                }
+                match &mut message.data.data {
+                    SignerMessageData::Commit(commitment)
+                        if self.forge_commitment_identifier_from.as_ref()
+                            == Some(&message.from) =>
+                    {
+                        commitment.identifier = unrecognized_identifier().into();
+                    }
+                    SignerMessageData::Sign(signature)
+                        if self.forge_signature_identifier_from.as_ref() == Some(&message.from) =>
+                    {
+                        signature.identifier = unrecognized_identifier().into();
+                    }
+                    _ => {}
                 }
                 self.signer
                     .process(SignerEvent::Message(
@@ -1228,6 +1264,8 @@ mod tests {
                     receiver,
                     withhold_signature: false,
                     corrupt_incoming_signatures: false,
+                    forge_commitment_identifier_from: None,
+                    forge_signature_identifier_from: None,
                 }
             })
             .collect();
@@ -1765,6 +1803,97 @@ mod tests {
         }
         let signed_entries = assert_round_complete(&mut payload_source)?;
         assert_eq!(signed_entries.synthetics.len(), 2);
+
+        Ok(())
+    }
+    #[tokio::test]
+    async fn should_ignore_commitments_with_unrecognized_identifiers() -> Result<()> {
+        let price_data = PriceData {
+            synthetics: vec![
+                synthetic_data("FIRST", 3.50, &["A"], &[2], 1),
+                synthetic_data("SECOND", 3.50, &["A"], &[2], 1),
+            ],
+            generics: vec![],
+        };
+        let (mut signers, mut network, mut payload_source) =
+            construct_signers(2, vec![price_data; 3]).await?;
+
+        // Follower #1's commitment claims an identifier outside the key set.
+        // If the leader counted it, it would stop collecting commitments
+        // and ask follower #1 to sign a package it isn't part of.
+        signers[0].forge_commitment_identifier_from = Some(signers[1].id.clone());
+
+        assign_roles(&mut signers).await;
+        signers[0]
+            .process(SignerEvent::RoundStarted("round".into()))
+            .await;
+
+        // Both followers commit
+        network.drain_one(&signers[0].id).await;
+        signers[1].process_incoming_messages().await;
+        signers[2].process_incoming_messages().await;
+
+        // The leader sees the forged commitment first
+        // (network.drain() delivers in arbitrary order, so step through it by hand)
+        network.drain_one(&signers[1].id).await;
+        signers[0].process_incoming_messages().await;
+        network.drain_one(&signers[2].id).await;
+        signers[0].process_incoming_messages().await;
+
+        while network.drain().await {
+            for signer in signers.iter_mut() {
+                signer.process_incoming_messages().await;
+            }
+        }
+
+        // It ignores the forged commitment and signs everything with follower #2.
+        let signed_entries = assert_round_complete(&mut payload_source)?;
+        assert_eq!(signed_entries.synthetics.len(), 2);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_ignore_signatures_with_unrecognized_identifiers() -> Result<()> {
+        let leader_prices = PriceData {
+            synthetics: vec![
+                synthetic_data("FIRST", 3.50, &["A"], &[2], 1),
+                synthetic_data("SECOND", 3.50, &["A"], &[2], 1),
+            ],
+            generics: vec![],
+        };
+        let follower1_prices = PriceData {
+            synthetics: vec![
+                synthetic_data("FIRST", 3.50, &["A"], &[2], 1),
+                synthetic_data("SECOND", 3.50, &["A"], &[3], 2),
+            ],
+            generics: vec![],
+        };
+        let follower2_prices = PriceData {
+            synthetics: vec![
+                synthetic_data("FIRST", 3.50, &["A"], &[3], 2),
+                synthetic_data("SECOND", 3.50, &["A"], &[2], 1),
+            ],
+            generics: vec![],
+        };
+
+        // Follower #1 agrees with the leader on FIRST, follower #2 on SECOND.
+        // Follower #2's signature claims an identifier outside the key set.
+        let (mut signers, mut network, mut payload_source) =
+            construct_signers(2, vec![leader_prices, follower1_prices, follower2_prices]).await?;
+        signers[0].forge_signature_identifier_from = Some(signers[2].id.clone());
+
+        // The leader rejects the forged signature and keeps waiting for follower #2,
+        // instead of feeding it into aggregation (which would fail the whole round).
+        assign_roles(&mut signers).await;
+        run_round(&mut signers, &mut network).await;
+        assert_round_incomplete(&mut payload_source);
+
+        // When the round ends, it still publishes the feed it has valid signatures for.
+        start_second_round(&mut signers, &mut network).await;
+        let signed_entries = assert_round_complete(&mut payload_source)?;
+        assert_eq!(signed_entries.synthetics.len(), 1);
+        assert_eq!(signed_entries.synthetics[0].feed.data.synthetic, "FIRST");
 
         Ok(())
     }
