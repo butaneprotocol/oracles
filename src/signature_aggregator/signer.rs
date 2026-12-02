@@ -370,7 +370,9 @@ impl Signer {
                     round,
                     "finishing round before collecting enough commitments; not publishing any new payloads"
                 );
-                self.republish_last_payload(self.id.clone()).await
+                let publish_result = self.republish_last_payload(self.id.clone()).await;
+                self.state = SignerState::Leader(LeaderState::Ready);
+                publish_result
             }
             SignerState::Leader(LeaderState::CollectingSignatures { round, .. }) => {
                 info!(round, "finishing round before collecting enough signatures");
