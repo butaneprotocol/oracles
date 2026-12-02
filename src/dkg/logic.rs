@@ -20,7 +20,7 @@ use frost_ed25519::{
 use futures::future::join_all;
 use minicbor::{Decode, Encode};
 use pallas_crypto::hash::Hasher;
-use rand::thread_rng;
+use rand_8::thread_rng;
 use tokio::{join, select, sync::RwLock, time::sleep};
 use tracing::{debug, info, trace};
 

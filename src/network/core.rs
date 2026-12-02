@@ -16,7 +16,6 @@ use minicbor::{Decode, Decoder, Encode, Encoder, bytes::ByteVec};
 use minicbor_io::{AsyncReader, AsyncWriter};
 use opentelemetry::{Context as OtelContext, propagation::TextMapPropagator};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
-use rand::thread_rng;
 use tokio::{
     join,
     net::{
@@ -494,8 +493,8 @@ impl Core {
 
         // Generate our own ECDH secret
         let ecdh_secret = {
-            let rng = thread_rng();
-            ecdh::EphemeralSecret::random_from_rng(rng)
+            let mut rng = rand::rng();
+            ecdh::EphemeralSecret::random_from_rng(&mut rng)
         };
 
         // Respond to the other client's open request with our own
@@ -607,8 +606,8 @@ impl Core {
 
         // Generate our secret for ECDH
         let ecdh_secret = {
-            let rng = thread_rng();
-            ecdh::EphemeralSecret::random_from_rng(rng)
+            let mut rng = rand::rng();
+            ecdh::EphemeralSecret::random_from_rng(&mut rng)
         };
 
         // Generate the message with our ephemeral nonce and our public key

@@ -4,7 +4,6 @@ version = "0.27.4"
 edition = "2024"
 default-run = "oracles"
 description = "Oracles"
-homepage = "https://github.com/butaneprotocol/oracles"
 repository = "https://github.com/butaneprotocol/oracles"
 publish = false
 
@@ -39,13 +38,13 @@ opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
 pallas-crypto = "1"
 pallas-primitives = "1"
 plutus-parser = { git = "https://github.com/SundaeSwap-finance/plutus-parser", rev = "cb27b9e", features = ["derive"] }
-rand = "0.8.5"
+rand_8 = { package = "rand", version = "0.8"}
+rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "query"] }
 rust_decimal = "1"
 rustls = { version = "0.23", default-features = false, features = ["logging", "tls12", "ring"] }
 serde = "1"
 serde_json = "1"
-temp-env = "0.3"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 tokio-util = { version = "0.7", features = ["full"] }
@@ -55,7 +54,10 @@ tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
-x25519-dalek = { version = "2" }
+x25519-dalek = { version = "3" }
+
+[dev-dependencies]
+temp-env = "0.3"
 
 [package.metadata.dist]
 dist = true

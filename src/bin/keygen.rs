@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::Parser;
 use frost_ed25519::keys::{self as frost_keys, IdentifierList, KeyPackage};
 use oracles::keys;
-use rand::thread_rng;
+use rand_8::thread_rng;
 use tracing::warn;
 
 #[derive(Parser, Debug)]

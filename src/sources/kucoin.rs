@@ -2,7 +2,7 @@ use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use futures::{FutureExt as _, SinkExt, StreamExt, future::BoxFuture};
-use rand::{RngCore, thread_rng};
+use rand::Rng;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -55,7 +55,7 @@ impl KucoinSource {
     async fn query_impl(&self, sink: &PriceSink) -> Result<()> {
         let (mut stream, ping_interval) = self.connect().await?;
         let sub_request = KucoinRequest {
-            id: thread_rng().next_u64(),
+            id: rand::rng().next_u64(),
             type_: "subscribe".into(),
             topic: Some(format!(
                 "/market/snapshot:{}",
@@ -69,7 +69,7 @@ impl KucoinSource {
             loop {
                 sleep(ping_interval).await;
                 let ping_req = KucoinRequest {
-                    id: thread_rng().next_u64(),
+                    id: rand::rng().next_u64(),
                     type_: "ping".into(),
                     topic: None,
                 };
